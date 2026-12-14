@@ -1659,10 +1659,7 @@ async function fetchStoreUpdatesCount(store){
   var cutoff = Date.now() - UPDATES_DAYS_RANGE * 24 * 3600 * 1000;
 
   // Step 1: 取 data_id
-  var r1 = await fetch(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
-  if(!r1.ok) throw new Error('search HTTP '+r1.status);
-  var d1 = await r1.json();
-  if(d1.error) throw new Error(d1.error);
+  var d1 = await serpFetchJson(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
 
   var dataId = null;
   if(d1.local_results && d1.local_results.length > 0){
@@ -1689,10 +1686,7 @@ async function fetchStoreUpdatesCount(store){
     var url = PROXY+'/search?engine=google_maps_posts&data_id='+encodeURIComponent(dataId)+'&hl=zh-tw';
     if(nextPageToken) url += '&next_page_token='+encodeURIComponent(nextPageToken);
 
-    var r2 = await fetch(url);
-    if(!r2.ok) throw new Error('posts HTTP '+r2.status);
-    var d2 = await r2.json();
-    if(d2.error) throw new Error(d2.error);
+    var d2 = await serpFetchJson(url);
 
     var posts = d2.posts || [];
     if(posts.length === 0) break;
@@ -1898,12 +1892,32 @@ function reportLockRemaining(scanDate){
   return {days:days, hours:hours};
 }
 
+// 具重試的 SerpApi(Proxy) 呼叫：Proxy 冷啟動／逾時／暫時性錯誤時自動重試最多3次
+async function serpFetchJson(url){
+  var lastErr = null;
+  for(var a = 0; a < 3; a++){
+    try{
+      var r = await fetch(url);
+      var d = null;
+      try{ d = await r.json(); }catch(e){ throw new Error('回應格式錯誤(HTTP '+r.status+')'); }
+      if(d && d.error){
+        if(/hasn't returned any results|no results/i.test(d.error)) return {empty:true};
+        throw new Error(d.error);
+      }
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return d;
+    }catch(e){
+      lastErr = e;
+      if(a < 2) await new Promise(function(res){ setTimeout(res, 1500*(a+1)); });
+    }
+  }
+  throw lastErr;
+}
+
 async function fetchStoreReviews(store, region){
   var PROXY = 'https://etipets-proxy.onrender.com';
   // Step 1: search
-  var r1 = await fetch(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
-  var d1 = await r1.json();
-  if(d1.error) throw new Error(d1.error);
+  var d1 = await serpFetchJson(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
   var dataId = null;
   if(d1.local_results && d1.local_results.length > 0){
     var matched = null;
@@ -1917,11 +1931,10 @@ async function fetchStoreReviews(store, region){
   } else if(d1.place_results && d1.place_results.data_id){
     dataId = d1.place_results.data_id;
   }
-  if(!dataId) return [];
+  if(!dataId) throw new Error('找不到門市 data_id');
   // Step 2: reviews
-  var r2 = await fetch(PROXY+'/search?engine=google_maps_reviews&data_id='+encodeURIComponent(dataId)+'&hl=zh-tw&sort_by=newestFirst');
-  var d2 = await r2.json();
-  if(d2.error) return [];
+  var d2 = await serpFetchJson(PROXY+'/search?engine=google_maps_reviews&data_id='+encodeURIComponent(dataId)+'&hl=zh-tw&sort_by=newestFirst');
+  if(d2.empty) return [];
   var reviews = (d2.reviews || []).slice(0, 5);
   // Filter 3 stars and below
   return reviews.filter(function(rv){ return rv.rating <= 3; }).map(function(rv){
@@ -1975,12 +1988,30 @@ function renderReportResults(el, cache){
   html += '<div class="rpt-summary-bar">';
   html += '<div class="rpt-sum-card"><div class="val" style="color:#dc2626">'+totalBad+'</div><div class="lbl">3星以下評論數</div></div>';
   html += '<div class="rpt-sum-card"><div class="val" style="color:#f97316">'+totalStores+'</div><div class="lbl">有負評的門市</div></div>';
-  html += '<div class="rpt-sum-card"><div class="val" style="color:#64748b">'+cache.totalScanned+'</div><div class="lbl">已掃描門市</div></div>';
+  var failedList = [];
+  cache.regions.forEach(function(r){ r.stores.forEach(function(s){ if(s.failed) failedList.push({region:r.name, name:s.name, err:s.err||''}); }); });
+  var allCnt = cache.totalStores || (cache.totalScanned + (cache.failed||0));
+  html += '<div class="rpt-sum-card"><div class="val" style="color:#64748b">'+cache.totalScanned+'</div><div class="lbl">已掃描門市（共 '+allCnt+' 間）</div></div>';
   html += '<div class="rpt-sum-card"><div class="val" style="color:#059669">'+(cache.totalScanned - totalStores)+'</div><div class="lbl">無負評門市</div></div>';
+  if((cache.failed||0) > 0) html += '<div class="rpt-sum-card"><div class="val" style="color:#d97706">'+cache.failed+'</div><div class="lbl">掃描失敗門市</div></div>';
   html += '</div>';
+  if((cache.failed||0) > 0){
+    html += '<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:14px 18px;margin-bottom:16px;font-size:.78rem;color:#92400e">';
+    if(failedList.length > 0){
+      html += '<div style="font-weight:800;margin-bottom:6px">⚠️ '+failedList.length+' 間門市掃描失敗（可能是 Proxy 逾時或 SerpApi 暫時錯誤），尚未納入統計：</div>';
+      html += '<div style="line-height:1.8;margin-bottom:10px">'+failedList.map(function(f){ return f.region+'・'+f.name+(f.err?'（'+f.err+'）':''); }).join('<br>')+'</div>';
+      html += '<button class="rpt-scan-btn" style="background:#d97706" onclick="startReportScan(true)">🔁 只重掃失敗門市（'+failedList.length+' 間）</button>';
+    } else {
+      html += '<div style="font-weight:800;margin-bottom:6px">⚠️ 上次掃描有 '+cache.failed+' 間門市失敗（舊版紀錄無明細），尚未納入統計。</div>';
+      html += '<button class="rpt-scan-btn" style="background:#d97706" onclick="forceRescanReport()">🔓 解除鎖定並重新掃描（需密碼）</button>';
+    }
+    html += '</div>';
+  }
 
   if(totalBad === 0){
-    html += '<div class="rpt-empty">🎉 本次掃描範圍內，所有門市最新5則評論均無3星以下負評！</div>';
+    html += (cache.failed||0) > 0
+      ? '<div class="rpt-empty">已成功掃描的門市最新5則評論均無3星以下負評；失敗門市請先重掃後再確認。</div>'
+      : '<div class="rpt-empty">🎉 本次掃描範圍內，所有門市最新5則評論均無3星以下負評！</div>';
   } else {
     // By region
     cache.regions.forEach(function(r){
@@ -2026,16 +2057,27 @@ function renderReportResults(el, cache){
   el.innerHTML = html;
 }
 
-async function startReportScan(){
-  var pwd = prompt('🔒 請輸入掃描密碼：');
+async function forceRescanReport(){
+  var pwd = prompt('🔒 解除鎖定並重新掃描全部門市，請輸入密碼：');
   if(pwd === null) return;
-  if(pwd !== 'pet1314'){ alert('❌ 密碼錯誤，掃描取消。'); return; }
+  if(pwd !== 'pet1314'){ alert('❌ 密碼錯誤，已取消。'); return; }
+  var cc = getReportCache();
+  if(cc){ cc.scanDate = new Date(0).toISOString(); saveReportCache(cc); }
+  startReportScan(false, true);
+}
+
+async function startReportScan(onlyFailed, skipPwd){
+  if(!skipPwd){
+    var pwd = prompt('🔒 請輸入掃描密碼：');
+    if(pwd === null) return;
+    if(pwd !== 'pet1314'){ alert('❌ 密碼錯誤，掃描取消。'); return; }
+  }
 
   var c = document.getElementById('content');
 
-  // Check lock
+  // Check lock（只重掃失敗門市時不受鎖定限制，也不重設鎖定時間）
   var cache = getReportCache();
-  if(cache){
+  if(cache && !onlyFailed){
     var remaining = reportLockRemaining(cache.scanDate);
     if(remaining){
       alert('距離下次可掃描還有 '+remaining.days+'天'+remaining.hours+'小時，請勿重複掃描！');
@@ -2045,15 +2087,19 @@ async function startReportScan(){
 
   // Build all stores list
   var allStores = [];
+  var oldFailed = {};
+  if(onlyFailed && cache){
+    cache.regions.forEach(function(r){ r.stores.forEach(function(s){ if(s.failed) oldFailed[r.id+'|'+s.name] = true; }); });
+  }
   REGIONS.forEach(function(r){
     r.stores.forEach(function(s){
+      if(onlyFailed && !oldFailed[r.id+'|'+s.name]) return;
       allStores.push({store: s, region: r});
     });
   });
+  if(onlyFailed && allStores.length === 0){ alert('沒有需要重掃的失敗門市。'); return; }
 
   var total = allStores.length;
-  var done = 0;
-  var failed = 0;
 
   // Progress UI
   c.innerHTML = '<div class="rpt-header"><div><h2>🚨 評論通報</h2><p>掃描中，請勿關閉頁面...</p></div></div>'
@@ -2065,10 +2111,10 @@ async function startReportScan(){
     + '</div>';
 
   // Build result structure
-  var resultRegions = REGIONS.map(function(r){
+  var resultRegions = (onlyFailed && cache) ? cache.regions : REGIONS.map(function(r){
     return {
       id: r.id, name: r.name, manager: r.manager, color: r.color,
-      stores: r.stores.map(function(s){ return {name: s.name, url: s.url, badReviews: null}; })
+      stores: r.stores.map(function(s){ return {name: s.name, url: s.url, badReviews: null, failed: false}; })
     };
   });
 
@@ -2089,15 +2135,13 @@ async function startReportScan(){
       var rr = resultRegions.find(function(r){ return r.id === item.region.id; });
       if(rr){
         var ss = rr.stores.find(function(s){ return s.name === item.store.name; });
-        if(ss) ss.badReviews = badRevs;
+        if(ss){ ss.badReviews = badRevs; ss.failed = false; ss.err = ''; }
       }
-      done++;
     } catch(e){
-      failed++;
       var rr2 = resultRegions.find(function(r){ return r.id === item.region.id; });
       if(rr2){
         var ss2 = rr2.stores.find(function(s){ return s.name === item.store.name; });
-        if(ss2) ss2.badReviews = [];
+        if(ss2){ ss2.badReviews = []; ss2.failed = true; ss2.err = (e && e.message) || '未知錯誤'; }
       }
     }
 
@@ -2106,10 +2150,13 @@ async function startReportScan(){
   }
 
   // Save to localStorage
+  var nAll = 0, nFail = 0;
+  resultRegions.forEach(function(r){ r.stores.forEach(function(s){ nAll++; if(s.failed) nFail++; }); });
   var cacheData = {
-    scanDate: new Date().toISOString(),
-    totalScanned: done,
-    failed: failed,
+    scanDate: (onlyFailed && cache) ? cache.scanDate : new Date().toISOString(),
+    totalScanned: nAll - nFail,
+    totalStores: nAll,
+    failed: nFail,
     regions: resultRegions
   };
   saveReportCache(cacheData);
