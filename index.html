@@ -1658,23 +1658,9 @@ async function fetchStoreUpdatesCount(store){
   var PROXY = 'https://etipets-proxy.onrender.com';
   var cutoff = Date.now() - UPDATES_DAYS_RANGE * 24 * 3600 * 1000;
 
-  // Step 1: 取 data_id
-  var d1 = await serpFetchJson(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
-
+  // Step 1: 取 data_id（快取＋多組搜尋詞）
   var dataId = null;
-  if(d1.local_results && d1.local_results.length > 0){
-    var matched = null;
-    for(var i=0;i<d1.local_results.length;i++){
-      if(d1.local_results[i].title && d1.local_results[i].title.indexOf(store.name.replace(/[店館院]/g,''))>-1){
-        matched=d1.local_results[i]; break;
-      }
-    }
-    if(!matched) matched=d1.local_results[0];
-    dataId = matched.data_id;
-  } else if(d1.place_results && d1.place_results.data_id){
-    dataId = d1.place_results.data_id;
-  }
-  if(!dataId) return { count: 0, error: 'no_data_id' };
+  try{ dataId = await resolveDataId(store); }catch(e){ return { count: 0, error: 'no_data_id' }; }
 
   // Step 2: google_maps_posts → 逐頁計算近60天則數
   var cnt = 0;
@@ -1893,9 +1879,10 @@ function reportLockRemaining(scanDate){
 }
 
 // 具重試的 SerpApi(Proxy) 呼叫：Proxy 冷啟動／逾時／暫時性錯誤時自動重試最多3次
-async function serpFetchJson(url){
+async function serpFetchJson(url, tries){
+  tries = tries || 3;
   var lastErr = null;
-  for(var a = 0; a < 3; a++){
+  for(var a = 0; a < tries; a++){
     try{
       var r = await fetch(url);
       var d = null;
@@ -1908,30 +1895,52 @@ async function serpFetchJson(url){
       return d;
     }catch(e){
       lastErr = e;
-      if(a < 2) await new Promise(function(res){ setTimeout(res, 1500*(a+1)); });
+      if(a < tries-1) await new Promise(function(res){ setTimeout(res, 1500*(a+1)); });
     }
   }
   throw lastErr;
 }
 
+// 門市 data_id 解析：先查瀏覽器快取，找不到再用多組搜尋詞依序嘗試（單一搜尋詞被 Google Maps 拒絕時可換詞）
+var DATAID_STORAGE_KEY = 'etipets_dataid_v1';
+function loadDataIdMap(){ try{ return JSON.parse(localStorage.getItem(DATAID_STORAGE_KEY)||'{}')||{}; }catch(e){ return {}; } }
+function saveDataIdMap(m){ try{ localStorage.setItem(DATAID_STORAGE_KEY, JSON.stringify(m)); }catch(e){} }
+async function resolveDataId(store){
+  var PROXY = 'https://etipets-proxy.onrender.com';
+  var map = loadDataIdMap();
+  if(map[store.name]) return map[store.name];
+  var core = store.name.replace(/[店館院]/g,'');
+  var qs = ['東森寵物 '+store.name, '東森寵物 '+store.name.replace(/店$/,''), 'ETPET 東森寵物 '+store.name, store.name+' 寵物'];
+  var lastErr = null;
+  for(var qi = 0; qi < qs.length; qi++){
+    try{
+      var d = await serpFetchJson(PROXY+'/search?engine=google_maps&q='+encodeURIComponent(qs[qi])+'&hl=zh-tw&gl=tw', 2);
+      var id = null;
+      if(d.local_results && d.local_results.length > 0){
+        var m = null, i;
+        for(i = 0; i < d.local_results.length; i++){
+          if(d.local_results[i].title && d.local_results[i].title.indexOf(core) > -1){ m = d.local_results[i]; break; }
+        }
+        if(!m){
+          for(i = 0; i < d.local_results.length; i++){
+            if(d.local_results[i].title && /東森|ETPET/i.test(d.local_results[i].title)){ m = d.local_results[i]; break; }
+          }
+        }
+        if(!m && qi === 0) m = d.local_results[0];   // 維持原行為：第一組搜尋詞無比對時取第一筆
+        if(m) id = m.data_id;
+      } else if(d.place_results && d.place_results.data_id){
+        id = d.place_results.data_id;
+      }
+      if(id){ map[store.name] = id; saveDataIdMap(map); return id; }
+    }catch(e){ lastErr = e; }
+  }
+  throw lastErr || new Error('找不到門市 data_id');
+}
+
 async function fetchStoreReviews(store, region){
   var PROXY = 'https://etipets-proxy.onrender.com';
-  // Step 1: search
-  var d1 = await serpFetchJson(PROXY+'/search?engine=google_maps&q='+encodeURIComponent('東森寵物 '+store.name)+'&hl=zh-tw&gl=tw');
-  var dataId = null;
-  if(d1.local_results && d1.local_results.length > 0){
-    var matched = null;
-    for(var i=0; i<d1.local_results.length; i++){
-      if(d1.local_results[i].title && d1.local_results[i].title.indexOf(store.name.replace(/[店館院]/g,'')) > -1){
-        matched = d1.local_results[i]; break;
-      }
-    }
-    if(!matched) matched = d1.local_results[0];
-    dataId = matched.data_id;
-  } else if(d1.place_results && d1.place_results.data_id){
-    dataId = d1.place_results.data_id;
-  }
-  if(!dataId) throw new Error('找不到門市 data_id');
+  // Step 1: data_id（快取＋多組搜尋詞）
+  var dataId = await resolveDataId(store);
   // Step 2: reviews
   var d2 = await serpFetchJson(PROXY+'/search?engine=google_maps_reviews&data_id='+encodeURIComponent(dataId)+'&hl=zh-tw&sort_by=newestFirst');
   if(d2.empty) return [];
